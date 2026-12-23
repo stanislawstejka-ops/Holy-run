@@ -1,0 +1,454 @@
+<title>Guardian Mile</title>
+<meta name="claude:search" content="A 2D side-scrolling browser game where an angel protects a running human for 1 kilometer. Play solo against random dangers, or online as Angel versus Devil with a room code. Includes good deeds such as rescuing a cat and parking a car.">
+<meta name="claude:viewport-fit-sides" content="cover">
+<style>
+:root{color-scheme:dark;--bg:#14132b;--panel:#211f45;--fg:#f6f2ff;--dim:#aaa6d0;--angel:#ffd86b;--devil:#ff5466;--good:#7be0a3}
+body{background:var(--bg);color:var(--fg);font:15px/1.45 system-ui,sans-serif}
+#app{max-width:1000px;margin:0 auto;padding-block:12px;padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px))}
+#stage{position:relative}
+canvas{width:100%;aspect-ratio:16/9;display:block;border-radius:10px;touch-action:none;user-select:none;-webkit-user-select:none;background:#8fd0ff}
+button,input{font:inherit;color:var(--fg);background:var(--panel);border:2px solid #4a4783;border-radius:10px;padding:9px 14px}
+button{cursor:pointer;touch-action:manipulation}button:disabled{opacity:.4;cursor:default}
+button:focus-visible,input:focus-visible{outline:3px solid var(--angel)}
+.a{border-color:var(--angel)}.d{border-color:var(--devil)}
+#bar{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-top:8px;min-height:76px}
+#bar button{padding:6px 2px;min-width:0;line-height:1.2;font-size:13px}
+#bar b{display:block;font-size:24px}
+#bar .sel{background:#6d1f3d}
+#hint{color:var(--dim);margin:8px 0;min-height:2.9em}
+#menu{position:fixed;inset:0;background:rgba(14,13,34,.94);overflow:auto;z-index:5;padding:max(16px,env(safe-area-inset-top,0px)) 16px}
+#box{max-width:440px;margin:4vh auto;display:flex;flex-direction:column;gap:12px}
+h1{font:700 34px/1.1 Georgia,serif;margin:0;color:var(--angel)}
+p{margin:0}.row{display:flex;gap:8px;flex-wrap:wrap}.row>*{flex:1;min-width:0}
+input{text-transform:uppercase;letter-spacing:.3em;text-align:center}
+#code{font:700 40px monospace;letter-spacing:.25em;text-align:center}
+</style>
+<div id="app">
+  <div id="stage"><canvas id="cv" width="960" height="540" aria-label="Game field"></canvas></div>
+  <div id="bar"></div>
+  <p id="hint"></p>
+  <button id="quit">Menu</button>
+</div>
+<div id="menu"><div id="box"></div></div>
+<script>
+"use strict";
+const $=id=>document.getElementById(id), cv=$("cv"), g=cv.getContext("2d");
+const GY=440, HX=260, PPM=40, GOAL=1000, LIMIT=240, NEED=8;
+const rnd=(a,b)=>a+Math.random()*(b-a), pick=a=>a[Math.random()*a.length|0], clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
+const shuffle=a=>{for(let i=a.length-1;i>0;i--){const j=Math.random()*(i+1)|0;[a[i],a[j]]=[a[j],a[i]]}return a};
+
+/* hazards: n name, i icon, w half width, ok = effective cards in versus */
+const H={
+ log:{n:"Rolling log",i:"🪵",w:30,ok:["jump","grab"]},
+ fire:{n:"Fire",i:"🔥",w:32,ok:["ext","water"]},
+ monster:{n:"Monster",i:"👹",w:30,ok:["light","grab"]},
+ trap:{n:"Bear trap",i:"🪤",w:24,ok:["jump","wrench"]},
+ rocks:{n:"Falling rocks",i:"🪨",w:34,ok:["shield","stop"]},
+ barrel:{n:"Explosive barrel",i:"🛢️",w:28,ok:["shield","water"]},
+ ice:{n:"Slippery ice",i:"🧊",w:44,ok:["sand","jump"]},
+ bolt:{n:"Lightning",i:"⚡",w:26,ok:["rod","stop"]},
+ hole:{n:"Hole",i:"🕳️",w:48,ok:["bridge","grab"]},
+ bridge:{n:"Crumbling platform",i:"🧱",w:55,ok:["bridge","grab"]}};
+const C={jump:["📣","Jump!"],grab:["🤲","Grab him"],shield:["🛡️","Shield"],ext:["🧯","Extinguisher"],water:["🪣","Water"],light:["✨","Holy light"],sand:["⏳","Sand"],rod:["🗼","Lightning rod"],bridge:["🪜","Plank"],wrench:["🔧","Disarm"],stop:["✋","Stop!"]};
+const DEEDS=[
+ {n:"Cat in a tree",item:"🐈",from:[0,190],to:[75,385],goal:"🧺"},
+ {n:"Car needs parking",item:"🚗",from:[-70,385],to:[80,385],goal:"🅿️"},
+ {n:"Heavy box",item:"📦",from:[-60,365],to:[70,300],goal:"🏠",who:"🧓"},
+ {n:"Lost duckling",item:"🐥",from:[-70,390],to:[75,390],goal:"🦆"},
+ {n:"Thirsty flower",item:"🚿",from:[-65,300],to:[70,380],goal:"🥀"},
+ {n:"Litter",item:"🥤",from:[-60,395],to:[60,370],goal:"🗑️"}];
+
+/* ---------- sound ---------- */
+let ac;function beep(f,d=.12,type="square"){if(!ac)return;const o=ac.createOscillator(),v=ac.createGain();o.type=type;o.frequency.value=f;v.gain.setValueAtTime(.05,ac.currentTime);v.gain.exponentialRampToValueAtTime(.001,ac.currentTime+d);o.connect(v).connect(ac.destination);o.start();o.stop(ac.currentTime+d)}
+addEventListener("pointerdown",()=>{try{ac=ac||new AudioContext();ac.resume()}catch(e){}});
+
+/* ---------- simulation (runs solo, or on the host) ---------- */
+function newGame(versus){
+  const S={versus,id:Math.random().toString(36).slice(2,8),t:0,d:0,v:0,y:0,vy:0,hearts:3,deeds:0,stam:2.5,sh:0,shcd:0,inv:0,slow:0,halt:0,th:[],dl:[],hand:null,nextEv:3,nextDeed:5,nid:1,gap:0,grab:false,drag:null,lock:0,over:null,msg:"",mt:0,ev:0,sfx:"",a:{x:200,y:200,down:false},dp:{x:800,y:120}};
+  if(versus){S.hand=[];for(let i=0;i<4;i++)S.hand.push({k:freshItem(S.hand),cd:0})}
+  return S;
+}
+const freshItem=hand=>pick(Object.keys(H).filter(k=>!hand.some(c=>c.k===k)));
+const prog=S=>clamp(S.d/GOAL,0,1);
+const say=(S,m,s)=>{S.msg=m;S.mt=1.8;S.sfx=s||"";S.ev++};
+function addThreat(S,k,x){
+  const th={id:S.nid++,k,x,age:0,solved:null,done:false,hp:1};
+  if(S.versus){
+    const ok=shuffle([...H[k].ok]).slice(0,Math.random()<.5?1:2);
+    const bad=shuffle(Object.keys(C).filter(c=>!H[k].ok.includes(c))).slice(0,4-ok.length);
+    th.cards=shuffle([...ok,...bad]);
+  }
+  S.th.push(th);say(S,"! "+H[k].n+" ahead","warn");
+}
+const target=S=>S.th.filter(t=>!t.solved&&!t.done&&t.x>S.d*PPM).sort((a,b)=>a.x-b.x)[0];
+function command(S,c,role){
+  if(S.over)return;
+  if(c.t==="jump"&&!S.versus&&role==="angel"){if(S.y<=0&&!S.grab){S.vy=620;say(S,"Jump!","jump")}}
+  if(c.t==="shield"&&!S.versus&&role==="angel"){if(S.shcd<=0){S.sh=1.5;S.shcd=5;say(S,"Shield up","good")}}
+  if(c.t==="card"&&S.versus&&role==="angel"){
+    const th=target(S);if(!th||th.id!==c.id||S.lock>0||!th.cards.includes(c.c))return;
+    if(H[th.k].ok.includes(c.c)){th.solved=c.c;say(S,C[c.c][1]+" stops the "+H[th.k].n.toLowerCase(),"good")}
+    else{th.cards=th.cards.filter(x=>x!==c.c);S.lock=.8;say(S,C[c.c][1]+" does nothing here!","bad")}
+  }
+  if(c.t==="place"&&S.versus&&role==="devil"){
+    const slot=S.hand[c.slot];if(!slot||slot.cd>0||slot.k!==c.k)return;
+    if(S.gap>0)return say(S,"Too soon","");
+    const x=clamp(c.x,S.d*PPM+300,S.d*PPM+690);
+    if(S.th.some(t=>!t.done&&Math.abs(t.x-x)<170))return say(S,"Too close to another hazard","");
+    addThreat(S,slot.k,x);S.gap=.9;
+    slot.cd=7-4.2*prog(S)+.5*S.deeds;slot.k=freshItem(S.hand);
+  }
+}
+function hurt(S,th){
+  th.done=true;
+  if(th.k==="ice"){S.halt=2.5;S.slow=2;return say(S,"He slipped! Time lost","bad")}
+  if(S.inv>0)return;
+  S.hearts--;S.inv=1.2;S.slow=2;say(S,H[th.k].n+" hit him!","bad");
+}
+function step(S,dt){
+  if(S.over)return;
+  S.t+=dt;S.mt-=dt;
+  for(const k of ["sh","shcd","inv","slow","halt","gap","lock"])S[k]=Math.max(0,S[k]-dt);
+  const base=(4.5+2.8*prog(S))*(S.slow>0?.6:1);
+  S.v=S.halt>0?0:base;S.d+=S.v*dt;
+  const hx=S.d*PPM, sp=base*PPM, a=S.a;
+
+  /* angel pointer: good deed first, then grab, then extinguisher */
+  if(a.down&&!S.was){
+    const dd=S.dl.find(q=>!q.ok&&Math.hypot(a.x-(q.sx+q.ix),a.y-q.iy)<55);
+    if(dd)S.drag=dd.id;
+    else if(!S.versus&&Math.hypot(a.x-HX,a.y-(GY-40-S.y))<65&&S.stam>.4)S.grab=true;
+  }
+  if(!a.down){
+    const q=S.dl.find(q=>q.id===S.drag);
+    if(q){const D=DEEDS[q.type];
+      if(Math.hypot(q.ix-D.to[0],q.iy-D.to[1])<60){q.ok=true;q.ix=D.to[0];q.iy=D.to[1];S.deeds++;
+        if(S.deeds%3===0&&S.hearts<3)S.hearts++;
+        say(S,"Good deed! "+S.deeds+" of "+NEED,"deed")}
+      else{q.ix=D.from[0];q.iy=D.from[1]}
+    }
+    S.drag=null;S.grab=false;
+  }
+  S.was=a.down;
+
+  /* height */
+  let lift=null;
+  for(const th of S.th){const dx=th.x-hx;
+    if(th.solved==="grab"&&dx<sp*.55&&dx>-90)lift=170;
+    if(th.solved==="jump"&&!th.used&&dx<sp*.36&&dx>0&&S.y<=0){S.vy=620;th.used=true}
+    if(th.solved==="shield"&&dx<120&&dx>-60)S.sh=Math.max(S.sh,.1);
+    if(th.solved==="stop"&&!th.used&&dx<130){th.used=true;S.halt=1.2}
+    if(th.solved==="stop"&&th.used&&S.halt<=0)th.done=true;
+  }
+  if(S.grab){S.stam-=dt;if(S.stam<=0){S.grab=false;S.stam=0}}else S.stam=Math.min(2.5,S.stam+dt*.5);
+  if(S.grab)lift=clamp(GY-40-a.y,0,230);
+  if(lift!==null){S.y+=(lift-S.y)*Math.min(1,dt*10);S.vy=0}
+  else if(S.y>0||S.vy>0){S.vy-=1600*dt;S.y=Math.max(0,S.y+S.vy*dt);if(S.y===0)S.vy=0}
+
+  /* hazards */
+  for(const th of S.th){
+    th.age+=dt;
+    if(th.k==="monster"&&!th.solved&&!th.done)th.x-=35*dt;
+    const dx=th.x-hx;
+    if(!S.versus&&!th.solved&&a.down&&!S.grab&&S.drag===null&&(th.k==="fire"||th.k==="barrel")&&Math.hypot(a.x-(HX+dx),a.y-(GY-40))<85){
+      th.hp-=dt*1.6;if(th.hp<=0){th.solved="ext";say(S,"Fire risk put out","good")}
+    }
+    if(th.done||th.solved||Math.abs(dx)>H[th.k].w)continue;
+    const k=th.k;
+    if(S.sh>0&&["rocks","bolt","monster","barrel"].includes(k)){th.solved="shield";continue}
+    const clear={log:45,trap:40,ice:20,hole:8,bridge:8,fire:135,monster:135,barrel:135}[k];
+    if(clear===undefined||S.y<clear)hurt(S,th);
+  }
+  S.th=S.th.filter(t=>t.x>hx-360);
+
+  /* random events (solo) */
+  if(!S.versus){S.nextEv-=dt;
+    if(S.nextEv<=0&&S.d<GOAL-25){
+      const x=hx+720;
+      if(!S.th.some(t=>Math.abs(t.x-x)<210)){addThreat(S,pick(Object.keys(H)),x);S.nextEv=rnd(.8,1.2)*(3.8-2*prog(S))}
+    }
+  }else{for(const c of S.hand)c.cd=Math.max(0,c.cd-dt)}
+
+  /* good deeds */
+  S.nextDeed-=dt;
+  if(S.nextDeed<=0&&S.dl.length<2){const type=Math.random()*DEEDS.length|0,D=DEEDS[type];
+    S.dl.push({id:S.nid++,type,sx:1040,ix:D.from[0],iy:D.from[1],ok:false});S.nextDeed=rnd(9,13)}
+  for(const q of S.dl){q.sx-=S.v*PPM*.35*dt;
+    if(q.id===S.drag){q.ix=a.x-q.sx;q.iy=a.y}}
+  S.dl=S.dl.filter(q=>q.sx>-120);
+
+  if(S.hearts<=0)end(S,"devil","The human did not survive.");
+  else if(S.deeds>=NEED)end(S,"angel","Your good deeds banished the devil!");
+  else if(S.d>=GOAL){S.d=GOAL;end(S,"angel","He reached 1 kilometer safely!")}
+  else if(S.t>=LIMIT)end(S,"devil","Night fell before he reached 1 km.");
+}
+function end(S,who,why){S.over={who,why};S.sfx=who==="angel"?"deed":"bad";S.ev++}
+function snapshot(S){
+  const r=n=>Math.round(n*10)/10, t=S.versus&&target(S);
+  return {versus:S.versus,id:S.id,t:r(S.t),d:Math.round(S.d*100)/100,v:r(S.v),y:r(S.y),hearts:S.hearts,deeds:S.deeds,stam:r(S.stam),sh:r(S.sh),shcd:r(S.shcd),inv:r(S.inv),grab:S.grab,drag:S.drag,lock:r(S.lock),over:S.over,msg:S.msg,mt:r(S.mt),ev:S.ev,sfx:S.sfx,
+    a:S.a,dp:S.dp,tg:t?{id:t.id,k:t.k,cards:t.cards}:null,
+    th:S.th.map(t=>({id:t.id,k:t.k,x:Math.round(t.x),age:r(t.age),solved:t.solved,done:t.done,hp:r(t.hp)})),
+    dl:S.dl.map(q=>({id:q.id,type:q.type,sx:Math.round(q.sx),ix:Math.round(q.ix),iy:Math.round(q.iy),ok:q.ok})),
+    hand:S.hand&&S.hand.map(c=>({k:c.k,cd:r(c.cd)}))};
+}
+
+/* ---------- networking: Claude room, or the bundled server.js ---------- */
+let net=null;
+async function connect(onPeers){
+  if(window.claude&&window.claude.use){
+    const room=await window.claude.use("room");
+    if(!room)throw new Error("Live play isn't available in this view. Both players must be signed in and have access to this game.");
+    const off=room.onPeers(c=>onPeers(c.peers.filter(p=>!p.sameTab).map(p=>({id:p.peer,p:p.presence}))),e=>fail("Connection lost ("+e.code+"). Reload to try again."));
+    return {set:o=>room.presence(o).catch(()=>{}),close(){off();room.presence({c:null,role:null,s:null,in:null}).catch(()=>{})}};
+  }
+  return new Promise((res,rej)=>{
+    let ws;try{ws=new WebSocket((location.protocol==="https:"?"wss://":"ws://")+location.host)}catch(e){return rej(new Error("Online play needs server.js or the published page."))}
+    const peers=new Map();
+    ws.onmessage=e=>{const m=JSON.parse(e.data);m.gone?peers.delete(m.id):peers.set(m.id,m.p);onPeers([...peers].map(([id,p])=>({id,p})))};
+    ws.onopen=()=>res({set:o=>ws.readyState===1&&ws.send(JSON.stringify(o)),close(){ws.onclose=null;ws.close()}});
+    ws.onerror=()=>rej(new Error("No game server here. Run server.js or use the published page."));
+    ws.onclose=()=>fail("Connection to the server closed.");
+  });
+}
+
+/* ---------- client state ---------- */
+let mode=null,role="angel",S=null,view=null,recv=0,code="",other=null,lastSeen=0,cmds=[],seq=0,done=0,sel=-1,lastSend=0,seenEv=0,flash=0,peerList=[];
+const ptr={x:200,y:200,down:false};let ang={x:200,y:200};
+function act(c){
+  if(!mode||mode==="wait")return;
+  if(mode==="guest"){cmds.push({...c,n:++seq});cmds=cmds.slice(-6)}
+  else command(S,c,role);
+}
+function onPeers(list){
+  peerList=list;
+  if(!code)return;
+  const want=list.filter(q=>q.p&&q.p.c===code);
+  if(mode==="wait"||mode==="host"){
+    const gst=(other&&want.find(q=>q.id===other))||want.find(q=>q.p.role==="guest");
+    if(!gst)return;
+    other=gst.id;lastSeen=performance.now();
+    if(mode==="wait"){mode="host";S=newGame(true);done=0;$("menu").hidden=true}
+    const i=gst.p.in;
+    if(i){
+      if(role==="angel")S.dp=i.ptr;else S.a=i.ptr;
+      for(const c of i.cmds||[])if(c.n>done){done=c.n;command(S,c,role==="angel"?"devil":"angel")}
+      if(i.again===S.id&&S.over){S=newGame(true);done=0;cmds=[]}
+    }
+  }
+  if(mode==="join"||mode==="guest"){
+    const h=want.find(q=>q.p.role!=="guest"&&q.p.s);
+    if(!h)return;
+    if(mode==="join"){mode="guest";role=h.p.hr==="angel"?"devil":"angel";$("menu").hidden=true;seq=0;cmds=[]}
+    view=h.p.s;recv=lastSeen=performance.now();
+  }
+}
+
+/* ---------- menus ---------- */
+function screen(html){$("box").innerHTML=html;$("menu").hidden=false}
+const on=(id,f)=>{$(id).onclick=f};
+function leave(){if(net)net.close();net=null;mode=null;S=view=null;code="";other=null;sel=-1;cmds=[];flash=0}
+function home(){
+  leave();
+  screen(`<h1>Guardian Mile</h1><p>Get a running human safely to 1 km before nightfall, in under 4 minutes.</p>
+  <button class="a" id="solo">Solo: protect him from random dangers</button>
+  <button class="a" id="ha">Online: host as Angel</button>
+  <button class="d" id="hd">Online: host as Devil</button>
+  <div class="row"><input id="jc" maxlength="4" placeholder="CODE" aria-label="Room code"><button id="join">Join game</button></div>
+  <p style="color:var(--dim)">Good deeds: drag the thing at the roadside onto its goal. ${NEED} deeds beat the devil.</p>`);
+  on("solo",()=>{leave();mode="solo";role="angel";S=newGame(false);$("menu").hidden=true});
+  on("ha",()=>host("angel"));on("hd",()=>host("devil"));
+  on("join",()=>{const c=$("jc").value.trim().toUpperCase();if(c.length===4)online(c,"join")});
+}
+function fail(m){leave();screen(`<h1>Can't connect</h1><p id="why"></p><button id="back">Back</button>`);$("why").textContent=m;on("back",home)}
+async function online(c,m){
+  screen(`<p>Connecting…</p><button id="back">Cancel</button>`);on("back",home);
+  try{net=await connect(onPeers)}catch(e){return fail(e.message)}
+  code=c;mode=m;
+  if(m==="wait")screen(`<p>Send this code to your opponent. You are the <b>${role==="angel"?"Angel":"Devil"}</b>.</p><div id="code">${c}</div><p>Waiting for them to open the game and join…</p><button id="back">Cancel</button>`);
+  else screen(`<p>Looking for game <b id="jn"></b>…</p><button id="back">Cancel</button>`),$("jn").textContent=c;
+  on("back",home);
+  net.set(m==="wait"?{c,role:"host",hr:role,s:null,in:null}:{c,role:"guest",s:null,in:{ptr,cmds:[]}});
+  onPeers(peerList);
+}
+function host(r){leave();role=r;online(Array.from({length:4},()=>pick([..."ABCDEFGHJKLMNPQRSTUVWXYZ"])).join(""),"wait")}
+$("quit").onclick=home;
+
+/* ---------- input ---------- */
+function at(e){const r=cv.getBoundingClientRect();ptr.x=Math.round((e.clientX-r.left)*960/r.width);ptr.y=Math.round((e.clientY-r.top)*540/r.height)}
+cv.addEventListener("pointermove",at);
+cv.addEventListener("pointerdown",e=>{at(e);cv.setPointerCapture(e.pointerId);
+  if(role==="devil"){const V=current();if(V&&V.hand&&sel>=0&&ptr.x>HX+260){act({t:"place",slot:sel,k:V.hand[sel].k,x:V.d*PPM+ptr.x-HX});sel=-1}}
+  else ptr.down=true});
+addEventListener("pointerup",()=>ptr.down=false);addEventListener("pointercancel",()=>ptr.down=false);
+addEventListener("keydown",e=>{
+  if(e.repeat||e.target.tagName==="INPUT"||!mode)return;
+  if(["Space","KeyW","ArrowUp"].includes(e.code)){e.preventDefault();act({t:"jump"})}
+  if(e.code==="KeyE")act({t:"shield"});
+  const n="1234".indexOf(e.key);if(n>=0){const b=$("bar").children[n];if(b&&!b.disabled)b.onpointerdown(e)}
+});
+const current=()=>mode==="guest"?view:S;
+
+/* ---------- card bar and hint ---------- */
+let barKey="";
+function setBar(list){
+  const key=JSON.stringify(list.map(b=>[b.i,b.n,b.off,b.sel,b.cls]));
+  if(key===barKey)return;barKey=key;
+  const bar=$("bar");bar.textContent="";
+  for(const b of list){const e=document.createElement("button");e.innerHTML=`<b>${b.i}</b>${b.n}`;e.disabled=!!b.off;e.className=b.cls+(b.sel?" sel":"");e.onpointerdown=ev=>{ev.preventDefault();b.f&&b.f()};e.onclick=ev=>{if(ev.detail===0&&b.f)b.f()};bar.append(e)}
+}
+function ui(V){
+  let hint="";
+  if(!V){setBar([]);$("hint").textContent="";return}
+  if(!V.versus){
+    setBar([{i:"📣",n:"Jump (Space)",cls:"a",f:()=>act({t:"jump"})},{i:"🛡️",n:V.shcd>0?"Recharging "+Math.ceil(V.shcd):"Shield (E)",off:V.shcd>0,cls:"a",f:()=>act({t:"shield"})}]);
+    hint="Drag the man to lift him. Press and hold on a fire or barrel to put it out. Shield blocks rocks, lightning, monsters and blasts.";
+  }else if(role==="angel"){
+    const t=mode==="guest"?V.tg:target(V);
+    setBar(t?t.cards.map(c=>({i:C[c][0],n:C[c][1],off:V.lock>0,cls:"a",f:()=>act({t:"card",id:t.id,c})})):[]);
+    hint=t?"Incoming: "+H[t.k].n+". Pick the card that stops it (keys 1–4).":"You are the Angel. Watch for ! and do good deeds while the road is clear.";
+  }else{
+    setBar(V.hand.map((c,i)=>({i:c.cd>0?"⌛":H[c.k].i,n:c.cd>0?Math.ceil(c.cd)+" s":H[c.k].n,off:c.cd>0,sel:sel===i,cls:"d",f:()=>sel=i})));
+    hint="You are the Devil. Pick a hazard (1–4), then tap the road inside the red zone. Farther means the Angel waits longer to feel it.";
+  }
+  if($("hint").textContent!==hint)$("hint").textContent=hint;
+}
+
+/* ---------- drawing ---------- */
+function em(ch,x,y,s){g.font=s+"px serif";g.textAlign="center";g.textBaseline="middle";g.fillStyle="#000";g.fillText(ch,x,y)}
+function txt(s,x,y,size,col,al="center"){g.font="700 "+size+"px system-ui,sans-serif";g.textAlign=al;g.textBaseline="middle";g.lineWidth=4;g.strokeStyle="rgba(10,8,30,.75)";g.lineJoin="round";g.strokeText(s,x,y);g.fillStyle=col;g.fillText(s,x,y)}
+function ell(x,y,rx,ry,col,rot=0){g.fillStyle=col;g.beginPath();g.ellipse(x,y,rx,ry,rot,0,7);g.fill()}
+function line(pts,col,w){g.strokeStyle=col;g.lineWidth=w;g.lineCap="round";g.lineJoin="round";g.beginPath();pts.forEach((p,i)=>i?g.lineTo(...p):g.moveTo(...p));g.stroke()}
+function sky(V,hx){
+  const k=V?clamp(V.t/LIMIT,0,1):0,mix=(a,b)=>`rgb(${a.map((v,i)=>Math.round(v+(b[i]-v)*k*k))})`;
+  const gr=g.createLinearGradient(0,0,0,GY);gr.addColorStop(0,mix([105,185,250],[30,24,75]));gr.addColorStop(1,mix([210,240,255],[255,130,80]));
+  g.fillStyle=gr;g.fillRect(0,0,960,540);
+  ell(800,70+k*k*260,38,38,mix([255,240,150],[255,100,60]));
+  for(const [par,col,base,r] of [[.1,[150,190,210],420,190],[.25,[110,170,140],440,130]]){
+    const off=(hx*par)%320;for(let x=-off-160;x<1200;x+=320)ell(x,base,230,r,mix(col,[55,45,80]));
+  }
+  g.fillStyle=mix([95,170,85],[45,70,60]);g.fillRect(0,400,960,140);
+  g.fillStyle=mix([150,120,100],[80,62,70]);g.fillRect(0,GY,960,60);
+  g.fillStyle="rgba(255,255,255,.35)";for(let x=-(hx%90);x<960;x+=90)g.fillRect(x,GY+28,40,5);
+}
+function drawMan(V,hx){
+  const x=HX,y=GY-V.y,ph=hx/22,air=V.y>2,sw=air?.7:Math.sin(ph)*.9;
+  ell(x,GY+4,22*(1-V.y/400),5,"rgba(0,0,0,.25)");
+  if(V.inv>0&&Math.floor(V.inv*12)%2)return;
+  for(const s of [1,-1]){const a=sw*s;line([[x,y-30],[x+Math.sin(a)*16,y-15],[x+Math.sin(a)*22-(air?6:8*Math.max(0,-a*s)),y-1]],"#2b3560",7);line([[x+3,y-55],[x-Math.sin(a)*14,y-42],[x-Math.sin(a)*14+12,y-44]],"#e9b18a",6)}
+  line([[x,y-30],[x+5,y-58]],"#d94f30",14);ell(x+8,y-72,12,12,"#f0bd95");ell(x+6,y-78,13,8,"#4a2c20");ell(x+13,y-72,2,2,"#222");
+  if(V.sh>0){g.strokeStyle="#ffe680";g.lineWidth=5;g.fillStyle="rgba(255,230,128,.25)";g.beginPath();g.arc(x,y-42,58,0,7);g.fill();g.stroke()}
+}
+function drawThreat(t,x){
+  const k=t.k,s=t.solved,now=performance.now()/1000;
+  if(x>935){if(Math.floor(now*6)%2){ell(925,GY-60,22,22,"#ffcc00");txt("!",925,GY-60,30,"#a00")}return}
+  g.save();g.globalAlpha=Math.min(1,.35+t.age*1.4);
+  if(k==="hole"||k==="bridge"){
+    const w=H[k].w+10;g.fillStyle="#1b1020";g.fillRect(x-w,GY,w*2,60);
+    if(k==="bridge"&&!s){const fall=t.done?30:0;for(let i=0;i<4;i++){g.fillStyle="#b98952";g.fillRect(x-w+i*w/2+2,GY+fall+(i%2)*(t.done?14:3),w/2-4,12)}}
+    if(s==="bridge"){g.fillStyle="#d8a866";g.fillRect(x-w-8,GY-3,w*2+16,11)}
+  }else if(k==="ice"){ell(x,GY+5,54,10,s==="sand"?"#d9bb77":"#bfeaff");if(s!=="sand")line([[x-25,GY+2],[x+10,GY+2]],"#fff",3)}
+  else if(k==="log"){g.translate(x,GY-22);g.rotate(-now*5);ell(0,0,24,24,"#7a4a25");ell(0,0,16,16,"#c99560");line([[0,0],[14,0]],"#7a4a25",4)}
+  else if(k==="fire"){g.fillStyle="#5a3a20";g.fillRect(x-30,GY-10,60,10);
+    if(s){for(let i=0;i<3;i++)ell(x-18+i*18,GY-28-((now*30+i*13)%40),11,11,"rgba(230,230,240,.6)")}
+    else for(let i=0;i<5;i++){const h=(70+40*Math.sin(now*9+i*2))*(.3+.7*t.hp);ell(x-24+i*12,GY-h/2,9,h/2,"#ff6a1a");ell(x-24+i*12,GY-h/4,5,h/4,"#ffd23a")}}
+  else if(k==="monster"){const m=s?t.age*40:0,y=GY-55-Math.abs(Math.sin(now*6))*10-m;
+    g.globalAlpha*=s==="light"?Math.max(.1,.6-m/600):1;ell(x,y,32,52,"#6a2c91");ell(x-11,y-18,7,9,"#fff");ell(x+11,y-18,7,9,"#fff");ell(x-13,y-18,3,4,"#d00");ell(x+9,y-18,3,4,"#d00");
+    line([[x-18,y+10],[x-9,y+18],[x,y+9],[x+9,y+18],[x+18,y+10]],"#fff",4);line([[x-20,y-45],[x-30,y-68]],"#6a2c91",9);line([[x+20,y-45],[x+30,y-68]],"#6a2c91",9)}
+  else if(k==="trap"){if(s!=="wrench"){ell(x,GY-2,28,6,"#555");for(let i=-2;i<=2;i++)line([[x+i*11-5,GY-4],[x+i*11,GY-22],[x+i*11+5,GY-4]],"#c9ced6",3)}}
+  else if(k==="barrel"){if(t.done&&!s){ell(x,GY-35,60,50,"#ff8a1a");ell(x,GY-35,32,28,"#ffe14a")}
+    else{g.fillStyle=s==="water"||s==="ext"?"#5b7894":"#b3262e";g.fillRect(x-22,GY-58,44,58);g.fillStyle="#333";g.fillRect(x-24,GY-46,48,6);g.fillRect(x-24,GY-18,48,6);if(!s)ell(x+10,GY-66-Math.sin(now*20)*3,6,6,"#ffd23a")}}
+  else if(k==="rocks"){const h=clamp((x-HX)*.75,0,330);ell(x,GY+2,36,7,"rgba(0,0,0,.35)");
+    for(const [dx,dy,r] of [[-15,-16,17],[14,-20,20],[0,-48,15]])ell(x+dx,GY+dy-(t.done?0:h),r,r*.85,"#777d88",.3)}
+  else if(k==="bolt"){ell(x,GY-330,55,24,"#4b4f70");ell(x+25,GY-345,35,22,"#4b4f70");ell(x,GY+2,30,6,"rgba(255,240,80,.6)");
+    if(s==="rod"){line([[x,GY],[x,GY-150]],"#889",6);ell(x,GY-152,7,7,"#ffe14a")}
+    if(t.done||x<HX+50){const e=s==="rod"?GY-150:GY;line([[x,GY-310],[x-18,e-(e-GY+310)*.6],[x+10,e-(e-GY+310)*.45],[x-4,e]],"#fff176",7)}}
+  g.restore();
+  if(!t.done&&!s&&x>HX){const y=GY-175+Math.sin(now*8)*5;ell(x,y,17,17,"#ffcc00");txt("!",x,y+1,24,"#a00")}
+}
+function drawDeed(q){
+  const D=DEEDS[q.type],x=q.sx;
+  if(D.item==="🐈"){g.fillStyle="#6b4226";g.fillRect(x-12,210,24,190);ell(x,175,70,55,"#3f8f4e")}
+  if(!q.ok){g.setLineDash([7,6]);g.strokeStyle="#fff";g.lineWidth=3;g.beginPath();g.arc(x+D.to[0],D.to[1],34,0,7);g.stroke();g.setLineDash([])}
+  em(D.goal,x+D.to[0],D.to[1],44);
+  if(D.who)em(D.who,x+D.from[0]-38,385,48);
+  if(!q.ok)ell(x+q.ix,q.iy,32,32,"rgba(255,216,107,.55)");
+  em(D.item,x+q.ix,q.iy,44);
+  txt(q.ok?"Thank you! 💛":D.n,x,q.ok?265:120,18,q.ok?"#7be0a3":"#fff");
+}
+function drawAngel(x,y,drag){
+  const f=Math.sin(performance.now()/130)*.3;g.save();g.globalAlpha=.68;
+  ell(x-25,y-8,28,13,"#fff",.5+f);ell(x+25,y-8,28,13,"#fff",-.5-f);
+  g.fillStyle="#fff6d8";g.beginPath();g.moveTo(x-7,y-10);g.lineTo(x+7,y-10);g.lineTo(x+18,y+32);g.lineTo(x-18,y+32);g.fill();
+  ell(x,y-20,11,11,"#ffdcb5");g.strokeStyle="#ffd23a";g.lineWidth=4;g.beginPath();g.ellipse(x,y-38,13,5,0,0,7);g.stroke();
+  if(drag)ell(x,y,8,8,"#ffd86b");g.restore();
+}
+function drawDevil(x,y){
+  const f=Math.sin(performance.now()/100)*.35;
+  for(const s of [-1,1]){g.fillStyle="#5a0f22";g.beginPath();g.moveTo(x,y);g.lineTo(x+s*48,y-24-f*40);g.lineTo(x+s*34,y+6);g.lineTo(x+s*18,y-2);g.fill()}
+  ell(x,y+10,13,20,"#c4213a");ell(x,y-14,13,13,"#e0334c");line([[x-8,y-23],[x-15,y-38]],"#f6e7c1",5);line([[x+8,y-23],[x+15,y-38]],"#f6e7c1",5);
+  ell(x-5,y-16,3,3,"#ffe14a");ell(x+5,y-16,3,3,"#ffe14a");line([[x,y+28],[x+14,y+40],[x+26,y+30]],"#c4213a",4);
+}
+function hud(V){
+  g.fillStyle="rgba(14,12,40,.7)";g.fillRect(0,0,960,50);
+  txt("♥".repeat(Math.max(0,V.hearts))+"♡".repeat(3-Math.max(0,V.hearts)),14,26,28,"#ff6b7d","left");
+  g.fillStyle="#35335f";g.fillRect(150,20,420,12);g.fillStyle="#ffd86b";g.fillRect(150,20,420*V.d/GOAL,12);em("🏃",150+420*V.d/GOAL,25,26);em("🏁",586,25,24);
+  txt(Math.floor(V.d)+" m",650,26,22,"#fff");
+  const left=Math.max(0,Math.ceil(LIMIT-V.t));txt("🌙 "+Math.floor(left/60)+":"+String(left%60).padStart(2,"0"),745,26,22,left<30?"#ff6b7d":"#fff");
+  txt("💛 "+V.deeds+"/"+NEED,875,26,22,"#7be0a3");
+  if(!V.versus){g.fillStyle="#35335f";g.fillRect(14,58,100,7);g.fillStyle="#7be0a3";g.fillRect(14,58,40*V.stam,7);txt("grab",120,61,13,"#fff","left")}
+}
+
+/* ---------- loop ---------- */
+let prev=performance.now();
+function frame(now){
+  const dt=Math.min(.05,(now-prev)/1000);prev=now;
+  const alone=(mode==="host"||mode==="guest")&&now-lastSeen>4000;
+  /* presence only arrives on change, so also check who is still listed */
+  if(mode==="host"||mode==="guest"){if(peerList.some(q=>q.p&&q.p.c===code&&(mode==="host"?q.id===other:q.p.role==="host")))lastSeen=now}
+  if(mode==="solo"||(mode==="host"&&!alone)){
+    if(role==="angel")Object.assign(S.a,ptr);else S.dp={x:ptr.x,y:ptr.y};
+    step(S,dt);
+  }
+  if(net&&now-lastSend>50){
+    if(mode==="host"){net.set({c:code,role:"host",hr:role,s:snapshot(S),beat:Math.floor(now/1000)});lastSend=now}
+    if(mode==="guest"||mode==="join"){net.set({c:code,role:"guest",in:{ptr:{...ptr},cmds,again:again},beat:Math.floor(now/1000)});lastSend=now}
+  }
+  let V=mode==="guest"?view:S;
+  if(mode==="guest"&&V&&!V.over&&!alone)V={...V,d:V.d+V.v*Math.min(.25,(now-recv)/1000)};
+  const hx=V?V.d*PPM:now/8;
+  sky(V,hx);
+  if(V){
+    if(V.ev!==seenEv){seenEv=V.ev;const s=V.sfx;if(s==="warn")beep(660);if(s==="bad"){beep(120,.3,"sawtooth");flash=.35}if(s==="good")beep(880,.15,"sine");if(s==="deed"){beep(990,.3,"triangle")}if(s==="jump")beep(440,.08,"sine")}
+    for(const q of V.dl)drawDeed(q);
+    for(const t of V.th)drawThreat(t,HX+t.x-hx);
+    drawMan(V,hx);
+    const mine=role==="angel"?ptr:V.a;ang.x+=(mine.x-ang.x)*Math.min(1,dt*14);ang.y+=(mine.y-ang.y)*Math.min(1,dt*14);
+    drawAngel(ang.x,ang.y,V.drag!==null||V.grab);
+    if(V.versus){const p=role==="devil"?ptr:V.dp;drawDevil(p.x,p.y)}
+    if(role==="devil"&&!V.over){
+      g.fillStyle=sel>=0?"rgba(255,50,80,.3)":"rgba(255,50,80,.1)";g.fillRect(HX+300,GY-12,390,70);
+      if(sel>=0&&V.hand[sel])em(H[V.hand[sel].k].i,clamp(ptr.x,HX+300,HX+690),GY-25,40);
+    }
+    hud(V);
+    if(V.mt>0)txt(V.msg,480,82,24,V.sfx==="bad"?"#ff8b97":"#fff");
+    if(alone)txt("Opponent disconnected. Waiting…",480,250,30,"#fff");
+    if(V.over){
+      g.fillStyle="rgba(14,12,40,.78)";g.fillRect(0,0,960,540);
+      const won=V.versus?V.over.who===role:V.over.who==="angel";
+      txt(won?"You win!":"You lose",480,190,64,won?"#ffd86b":"#ff5466");txt(V.over.why,480,270,26,"#fff");
+      txt(Math.floor(V.d)+" m · "+V.deeds+" good deeds",480,320,22,"#aaa6d0");txt("Tap here to play again",480,400,28,"#7be0a3");
+    }
+  }else{drawMan({y:0,inv:0,sh:0},hx);drawAngel(420,250)}
+  flash=Math.max(0,flash-dt);if(flash>0){g.fillStyle=`rgba(255,40,60,${flash})`;g.fillRect(0,0,960,540)}
+  ui(V&&!V.over?V:null);
+  requestAnimationFrame(frame);
+}
+let again="";
+cv.addEventListener("pointerdown",()=>{
+  const V=current();if(!V||!V.over||ptr.y<360)return;
+  if(mode==="solo")S=newGame(false);
+  else if(mode==="host"){S=newGame(true);done=0;sel=-1}
+  else again=V.id;
+});
+home();requestAnimationFrame(frame);
+</script>
